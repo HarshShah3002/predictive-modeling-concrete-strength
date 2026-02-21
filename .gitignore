@@ -1,0 +1,19 @@
+# Python
+__pycache__/
+*.pyc
+
+# Virtual env
+concrete_env/
+venv/
+.env
+
+# Streamlit
+.streamlit/
+
+# OS junk
+.DS_Store
+
+# Secrets
+secrets.toml
+
+

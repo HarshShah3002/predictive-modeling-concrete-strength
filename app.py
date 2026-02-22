@@ -409,24 +409,23 @@ def card(col, title, value, sub):
 """,
         unsafe_allow_html=True
     )
+
+
 def build_pdf_report_minimal(
     inputs: dict,
     target_strength: float,
     predicted_strength: float,
     margin: float,
-    gauge_fig,                 # plotly fig
-    recommendations_md: str,   # genai text (markdown)
+    gauge_fig,               # kept for compatibility, not used in cloud-safe PDF
+    recommendations_md: str,
 ) -> bytes:
     """
     One-page professional PDF report:
     - Summary (target/pred/margin)
     - Inputs (2-column layout)
-    - Smaller Gauge visualization
+    - Cloud-safe gauge (drawn via ReportLab; no Plotly export)
     - Condensed GenAI recommendations (fits on 1 page)
     """
-    # Export Plotly gauge to PNG bytes (requires kaleido)
-    gauge_png = gauge_fig.to_image(format="png", scale=2)
-
     buf = io.BytesIO()
     c = canvas.Canvas(buf, pagesize=letter)
     W, H = letter
@@ -443,30 +442,28 @@ def build_pdf_report_minimal(
         c.setLineWidth(0.6)
         c.line(left, ypos, right, ypos)
 
-    def draw_wrapped_text(text, font_name="Helvetica", font_size=9.5, leading=12):
-        """Draw wrapped text lines within margins. Returns updated y."""
+    def draw_wrapped_text(text, font_name="Helvetica", font_size=9.3, leading=12):
+        """Draw wrapped text lines within margins. Uses current y and updates it."""
         nonlocal y
         c.setFont(font_name, font_size)
         max_width = right - left
 
-        # normalize markdown bullets a bit
         cleaned = (
-            text.replace("**", "")
-                .replace("•", "•")
+            text.replace("\r\n", "\n")
+                .replace("**", "")
                 .replace("* ", "• ")
+                .replace("- ", "• ")
         )
 
         for raw_line in cleaned.splitlines():
             line = raw_line.strip()
 
-            # blank line
             if not line:
                 y -= leading
                 if y <= bottom:
                     return
                 continue
 
-            # wrap
             words = line.split()
             current = ""
             for w in words:
@@ -479,6 +476,7 @@ def build_pdf_report_minimal(
                     if y <= bottom:
                         return
                     current = w
+
             if current:
                 c.drawString(left, y, current)
                 y -= leading
@@ -504,11 +502,11 @@ def build_pdf_report_minimal(
     y -= 14
 
     c.setFont("Helvetica", 10.5)
-    c.drawString(left, y, f"Target Strength: {target_strength:.2f} MPa")
+    c.drawString(left, y, f"Target Strength: {float(target_strength):.2f} MPa")
     y -= 12
-    c.drawString(left, y, f"Predicted Strength: {predicted_strength:.2f} MPa")
+    c.drawString(left, y, f"Predicted Strength: {float(predicted_strength):.2f} MPa")
     y -= 12
-    c.drawString(left, y, f"Margin (Pred − Target): {margin:.2f} MPa")
+    c.drawString(left, y, f"Margin (Pred − Target): {float(margin):.2f} MPa")
     y -= 18
 
     # ---------------- Inputs (2 columns) ----------------
@@ -540,38 +538,73 @@ def build_pdf_report_minimal(
         c.drawString(x, yy, f"{name}: {val}")
     y -= row_h * 4 + 16
 
-    # ---------------- Gauge visualization (smaller) ----------------
+    # ---------------- Gauge visualization (Cloud-safe PDF gauge) ----------------
     c.setFont("Helvetica-Bold", 12)
     c.drawString(left, y, "Result Visualization")
-    y -= 10
+    y -= 14
 
-    gauge_img = ImageReader(io.BytesIO(gauge_png))
+    gauge_width = right - left
+    gauge_height = 16
+    gauge_x = left
+    gauge_y = y - gauge_height
 
-    # make it smaller so content fits one page
-    img_w = right - left
-    img_h = 190  # reduced height (was ~240)
-    c.drawImage(
-        gauge_img,
-        left,
-        y - img_h,
-        width=img_w,
-        height=img_h,
-        preserveAspectRatio=True,
-        anchor="c",
-        mask="auto"
-    )
-    y -= img_h + 16
+    pred_val = float(predicted_strength)
+    tgt_val = float(target_strength)
+
+    lo = min(pred_val, tgt_val)
+    hi = max(pred_val, tgt_val)
+    padding = max((hi - lo) * 0.25, 1.0)
+    lo -= padding
+    hi += padding
+
+    def x_position(value):
+        return gauge_x + (float(value) - lo) / (hi - lo) * gauge_width
+
+    # base bar
+    c.setFillColor(colors.HexColor("#1f2937"))
+    c.roundRect(gauge_x, gauge_y, gauge_width, gauge_height, 6, fill=1, stroke=0)
+
+    target_x = x_position(tgt_val)
+
+    # below target
+    c.setFillColor(colors.HexColor("#fca5a5"))
+    c.roundRect(gauge_x, gauge_y, max(target_x - gauge_x, 0), gauge_height, 6, fill=1, stroke=0)
+
+    # above target
+    c.setFillColor(colors.HexColor("#86efac"))
+    c.roundRect(target_x, gauge_y, max((gauge_x + gauge_width) - target_x, 0), gauge_height, 6, fill=1, stroke=0)
+
+    # predicted marker
+    pred_x = x_position(pred_val)
+    c.setStrokeColor(colors.HexColor("#2563eb"))
+    c.setLineWidth(3)
+    c.line(pred_x, gauge_y - 6, pred_x, gauge_y + gauge_height + 6)
+
+    # target marker
+    c.setStrokeColor(colors.HexColor("#facc15"))
+    c.setLineWidth(3)
+    c.line(target_x, gauge_y - 6, target_x, gauge_y + gauge_height + 6)
+
+    # labels
+    c.setFont("Helvetica", 9)
+    c.setFillColor(colors.black)
+    c.drawString(gauge_x, gauge_y - 12, f"{lo:.1f} MPa")
+    c.drawRightString(gauge_x + gauge_width, gauge_y - 12, f"{hi:.1f} MPa")
+
+    c.setFont("Helvetica-Bold", 9)
+    c.drawString(left, gauge_y - 24, f"Predicted: {pred_val:.2f} MPa")
+    c.drawString(left + 200, gauge_y - 24, f"Target: {tgt_val:.2f} MPa")
+
+    y = gauge_y - 34
 
     # ---------------- GenAI recommendations (condensed) ----------------
     c.setFont("Helvetica-Bold", 12)
     c.drawString(left, y, "GenAI Recommendations")
     y -= 14
 
-    # Condense: keep Executive Summary + first 4 bullets + Conclusion if present
     txt = recommendations_md.replace("\r\n", "\n")
-
-    # naive section extraction to keep 1 page
     lines = [ln.strip() for ln in txt.split("\n")]
+
     out = []
     mode = None
     bullets_kept = 0
@@ -600,29 +633,19 @@ def build_pdf_report_minimal(
         if mode == "exec":
             out.append(ln)
         elif mode == "recs":
-            # keep only first 4 bullets to fit on 1 page
             is_bullet = ln.startswith(("-", "•", "*"))
             if is_bullet:
                 bullets_kept += 1
                 if bullets_kept <= 4:
                     out.append(ln.replace("* ", "• ").replace("- ", "• "))
             else:
-                # allow continuation lines only if we are still within kept bullets
                 if bullets_kept <= 4:
                     out.append(ln)
         elif mode == "conc":
             out.append(ln)
 
     condensed = "\n".join(out).strip()
-
-    draw_wrapped_text(condensed, font_name="Helvetica", font_size=9.3, leading=12)
-
-    # If we ran out of space, add truncation note
-    if y <= bottom + 20:
-        c.setFont("Helvetica-Oblique", 8)
-        c.setFillColor(colors.HexColor("#475569"))
-        c.drawString(left, bottom + 10, "Note: Recommendations truncated to keep the report to one page.")
-        c.setFillColor(colors.black)
+    draw_wrapped_text(condensed, font_name="Helvetica", font_size=9.2, leading=12)
 
     # Footer
     c.setFont("Helvetica-Oblique", 8)
@@ -635,6 +658,7 @@ def build_pdf_report_minimal(
     buf.seek(0)
     return buf.getvalue()
 
+
 def gauge_figure(pred, target, df_strength_min, df_strength_max):
     low_col = "rgba(252,165,165,0.65)"
     high_col = "rgba(34,197,94,0.55)"
@@ -643,15 +667,15 @@ def gauge_figure(pred, target, df_strength_min, df_strength_max):
 
     fig = go.Figure(go.Indicator(
         mode="gauge+number+delta",
-        value=pred,
+        value=float(pred),
         number={"suffix": f" {UNITS['strength']}"},
-        delta={"reference": target, "suffix": " vs target"},
+        delta={"reference": float(target), "suffix": " vs target"},
         gauge={
             "axis": {"range": [lo, hi]},
-            "threshold": {"line": {"color": "rgba(250,204,21,0.95)", "width": 4}, "value": target},
+            "threshold": {"line": {"color": "rgba(250,204,21,0.95)", "width": 4}, "value": float(target)},
             "steps": [
-                {"range": [lo, target], "color": low_col},
-                {"range": [target, hi], "color": high_col},
+                {"range": [lo, float(target)], "color": low_col},
+                {"range": [float(target), hi], "color": high_col},
             ],
             "bar": {"color": "rgba(37,99,235,0.90)"},
         },
@@ -660,9 +684,10 @@ def gauge_figure(pred, target, df_strength_min, df_strength_max):
     fig.update_layout(template="plotly_dark", height=360, margin=dict(l=20, r=20, t=70, b=20))
     return fig
 
+
 def better_recommendations(df, x_input, pred, target):
     meds = df.drop(columns=["strength"]).median(numeric_only=True)
-    gap = pred - target
+    gap = float(pred) - float(target)
     tips = []
 
     if gap >= 0:
@@ -949,59 +974,117 @@ Each method provides a different lens: visual patterns, linear coefficients, rul
         ],
     )
 
+    # 1) Scatter + Trendline (NO statsmodels)
     if method == "Scatter + Trendline (OLS)":
         st.markdown(
-            "This plot shows the raw KPI–strength relationship with a best-fit trendline. "
-            "It helps you see direction (positive/negative), spread, outliers, and whether a simple linear relationship is reasonable."
+            "This plot shows the raw KPI–strength relationship with a fitted linear trendline. "
+            "It helps you see direction (positive/negative), spread, and outliers."
         )
+
         feat = st.selectbox("Choose a KPI", FEATURES, key="ols_kpi")
-        fig = px.scatter(df, x=feat, y="strength", trendline="ols",
-                         title=f"{LABEL[feat]} vs Strength (trendline)")
-        fig.update_layout(template="plotly_dark", height=420, margin=dict(l=20, r=20, t=70, b=20))
+
+        fig = px.scatter(
+            df,
+            x=feat,
+            y="strength",
+            title=f"{LABEL[feat]} vs Strength (linear fit)"
+        )
+
+        x_vals = df[feat].astype(float).values
+        y_vals = df["strength"].astype(float).values
+        m, b = np.polyfit(x_vals, y_vals, 1)
+
+        x_line = np.linspace(x_vals.min(), x_vals.max(), 100)
+        y_line = m * x_line + b
+
+        fig.add_trace(go.Scatter(x=x_line, y=y_line, mode="lines", name="Linear fit"))
+
+        fig.update_layout(
+            template="plotly_dark",
+            height=420,
+            margin=dict(l=20, r=20, t=70, b=20)
+        )
         fig.update_xaxes(title=f"{LABEL[feat]} ({UNITS[feat]})")
         fig.update_yaxes(title=f"Strength ({UNITS['strength']})")
+
         st.plotly_chart(fig, use_container_width=True)
 
+    # 2) Multiple Linear Regression
     elif method == "Multiple Linear Regression (standardized coefficients)":
         st.markdown(
             "Multiple Linear Regression models strength as a weighted sum of all KPIs. "
             "Standardized coefficients let you compare effect sizes across variables. "
             "Interpretation is “all else equal”: a coefficient reflects how strength changes when that KPI changes while others are held constant."
         )
+
         coefs = lin_model.named_steps["lin"].coef_
         coef_df = pd.DataFrame({"KPI": FEATURES, "Coefficient": coefs}).sort_values(
             by="Coefficient", key=lambda s: s.abs(), ascending=False
         )
-        colors = ["rgba(34,197,94,0.75)" if v > 0 else "rgba(252,165,165,0.75)" for v in coef_df["Coefficient"]]
-        fig = go.Figure(go.Bar(x=coef_df["KPI"].map(lambda x: LABEL[x]), y=coef_df["Coefficient"], marker_color=colors))
+
+        bar_colors = [
+            "rgba(34,197,94,0.75)" if v > 0 else "rgba(252,165,165,0.75)"
+            for v in coef_df["Coefficient"]
+        ]
+
+        fig = go.Figure(
+            go.Bar(
+                x=coef_df["KPI"].map(lambda x: LABEL[x]),
+                y=coef_df["Coefficient"],
+                marker_color=bar_colors
+            )
+        )
         fig.add_hline(y=0)
-        fig.update_layout(template="plotly_dark", height=420, margin=dict(l=20, r=20, t=60, b=20),
-                          title="Multiple Linear Regression • Standardized Coefficients")
+        fig.update_layout(
+            template="plotly_dark",
+            height=420,
+            margin=dict(l=20, r=20, t=60, b=20),
+            title="Multiple Linear Regression • Standardized Coefficients"
+        )
         st.plotly_chart(fig, use_container_width=True)
 
+    # 3) Ridge Regression
     elif method == "Ridge Regression (standardized coefficients)":
         st.markdown(
             "Ridge Regression is a regularized linear model designed to handle multicollinearity (when predictors overlap). "
             "It shrinks coefficients toward zero to improve stability, often producing more reliable coefficient estimates than plain linear regression "
             "when variables like slag and ash have related effects."
         )
+
         coefs = ridge_model.named_steps["ridge"].coef_
         coef_df = pd.DataFrame({"KPI": FEATURES, "Coefficient": coefs}).sort_values(
             by="Coefficient", key=lambda s: s.abs(), ascending=False
         )
-        colors = ["rgba(34,197,94,0.75)" if v > 0 else "rgba(252,165,165,0.75)" for v in coef_df["Coefficient"]]
-        fig = go.Figure(go.Bar(x=coef_df["KPI"].map(lambda x: LABEL[x]), y=coef_df["Coefficient"], marker_color=colors))
+
+        bar_colors = [
+            "rgba(34,197,94,0.75)" if v > 0 else "rgba(252,165,165,0.75)"
+            for v in coef_df["Coefficient"]
+        ]
+
+        fig = go.Figure(
+            go.Bar(
+                x=coef_df["KPI"].map(lambda x: LABEL[x]),
+                y=coef_df["Coefficient"],
+                marker_color=bar_colors
+            )
+        )
         fig.add_hline(y=0)
-        fig.update_layout(template="plotly_dark", height=420, margin=dict(l=20, r=20, t=60, b=20),
-                          title="Ridge Regression • Standardized Coefficients")
+        fig.update_layout(
+            template="plotly_dark",
+            height=420,
+            margin=dict(l=20, r=20, t=60, b=20),
+            title="Ridge Regression • Standardized Coefficients"
+        )
         st.plotly_chart(fig, use_container_width=True)
 
+    # 4) Decision Tree
     elif method == "Decision Tree Regressor (depth=3 visualization)":
         st.markdown(
             "Decision Trees estimate strength through a sequence of split rules (if-then conditions). "
             "This captures non-linear effects and interactions (e.g., a cement threshold followed by age or water splits). "
             "A shallow depth keeps the explanation readable and avoids overly complex trees."
         )
+
         fig, ax = plt.subplots(figsize=(18, 7))
         plot_tree(
             tree_model,
@@ -1013,14 +1096,19 @@ Each method provides a different lens: visual patterns, linear coefficients, rul
         ax.set_title("Decision Tree Regressor (max_depth=3)")
         st.pyplot(fig)
 
+    # 5) Classification
     elif method == "Classification: Strength ≥ threshold (Logistic / LDA / QDA / KNN)":
         st.markdown(
             "This converts the problem into a binary decision: whether strength meets a threshold (pass/fail). "
-            "This is useful for screening mixes against a required strength level. "
-            "Different classifiers make different assumptions and can behave differently depending on the data shape."
+            "This is useful for screening mixes against a required strength level."
         )
 
-        threshold = st.number_input("Classification threshold (MPa)", min_value=0.0, value=40.0, step=1.0)
+        threshold = st.number_input(
+            "Classification threshold (MPa)",
+            min_value=0.0,
+            value=40.0,
+            step=1.0
+        )
 
         X = df.drop(columns=["strength"])
         y = (df["strength"] >= threshold).astype(int)
@@ -1029,7 +1117,11 @@ Each method provides a different lens: visual patterns, linear coefficients, rul
             X, y, test_size=0.30, random_state=42, stratify=y
         )
 
-        model_choice = st.selectbox("Choose classifier", ["Logistic Regression", "LDA", "QDA", "KNN"], key="clf_choice")
+        model_choice = st.selectbox(
+            "Choose classifier",
+            ["Logistic Regression", "LDA", "QDA", "KNN"],
+            key="clf_choice"
+        )
 
         if model_choice == "Logistic Regression":
             st.markdown(
@@ -1040,6 +1132,7 @@ Each method provides a different lens: visual patterns, linear coefficients, rul
                 ("scaler", StandardScaler()),
                 ("logit", LogisticRegression(max_iter=2000))
             ])
+
         elif model_choice == "LDA":
             st.markdown(
                 "**LDA (Linear Discriminant Analysis)** assumes each class is Gaussian and shares a common covariance structure. "
@@ -1049,6 +1142,7 @@ Each method provides a different lens: visual patterns, linear coefficients, rul
                 ("scaler", StandardScaler()),
                 ("lda", LinearDiscriminantAnalysis())
             ])
+
         elif model_choice == "QDA":
             st.markdown(
                 "**QDA (Quadratic Discriminant Analysis)** is like LDA but allows different covariance per class. "
@@ -1058,6 +1152,7 @@ Each method provides a different lens: visual patterns, linear coefficients, rul
                 ("scaler", StandardScaler()),
                 ("qda", QuadraticDiscriminantAnalysis())
             ])
+
         else:
             k = st.slider("K (neighbors)", 1, 25, 5)
             st.markdown(
@@ -1071,10 +1166,12 @@ Each method provides a different lens: visual patterns, linear coefficients, rul
 
         clf.fit(X_train, y_train)
         preds = clf.predict(X_test)
+
         acc = accuracy_score(y_test, preds)
         st.metric("Test Accuracy", f"{acc:.3f}")
 
         cm = confusion_matrix(y_test, preds)
+
         cm_fig = px.imshow(
             cm,
             text_auto=True,
@@ -1084,7 +1181,11 @@ Each method provides a different lens: visual patterns, linear coefficients, rul
             y=["Below threshold", "Meets threshold"],
             title="Confusion Matrix"
         )
-        cm_fig.update_layout(template="plotly_dark", height=420, margin=dict(l=20, r=20, t=70, b=20))
+        cm_fig.update_layout(
+            template="plotly_dark",
+            height=420,
+            margin=dict(l=20, r=20, t=70, b=20)
+        )
         st.plotly_chart(cm_fig, use_container_width=True)
 
         tn, fp, fn, tp = cm.ravel()
@@ -1100,8 +1201,6 @@ Each method provides a different lens: visual patterns, linear coefficients, rul
 **Interpretation for this run:** {interpret_confusion(cm)}
 """
         )
-
-
 # =========================
 # PREDICT STRENGTH
 # =========================
